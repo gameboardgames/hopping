@@ -1,0 +1,435 @@
+#!/usr/bin/env bash
+# hopping — a Linux terminal dashboard for a single network path.
+
+usage() {
+    cat <<'HELP'
+Usage: hopping [-l | -loop | --loop] DOMAIN_OR_IP
+
+  hopping example.com          Show one snapshot and exit
+  hopping -l 1.1.1.1           Update every two seconds (Ctrl+C to quit)
+  hopping ::1 -loop            Monitor an IPv6 destination
+
+Requires Bash, Linux iputils ping, iproute2 (ip), getent, awk and coreutils.
+On Debian/Ubuntu, the networking packages are iputils-ping and iproute2.
+
+The route is discovered with ICMP hop limits up to 30, and refreshed every
+30 seconds in loop mode. Each known address gets its own direct echo probe.
+RTT is the round trip from this machine to that address. An empty meter
+means no echo reply within 1.5 seconds. A * is an unidentified hop. A DST
+row tests the destination when discovery could not establish its hop number.
+The four green bands start at 0, 5, 10 and 25 ms. At 50 ms the meter
+turns orange. Above 500 ms it shows a single dark-red block.
+
+Link ON means the selected interface has a route and an active link.
+Gateway shows the next hop, or the interface default for an on-link target.
+Rates cover all traffic on that interface. MiB totals are interface counters
+since creation or reset. DNS shows the first reported resolver. DHCP shows
+the IPv4 server when systemd-networkd or NetworkManager exposes the lease.
+Small windows stack the panels. Long live views rotate through pages.
+Set NO_COLOR=1 to disable colors. Redirected output is plain text.
+HELP
+}
+
+die() { printf 'hopping: %s\n' "$*" >&2; exit 1; }
+loop=0
+target=
+for arg in "$@"; do
+    case $arg in
+        -l|-loop|--loop) loop=1 ;;
+        -h|--help) usage; exit 0 ;;
+        -*) die "unknown option '$arg' (see --help)" ;;
+        *) [[ -z $target && -n $arg ]] || die "supply one domain or IP"
+           target=$arg ;;
+    esac
+done
+[[ -n $target ]] || { usage >&2; exit 2; }
+[[ $target =~ ^[a-zA-Z0-9:.][a-zA-Z0-9_.:%-]*$ && ${#target} -le 253 ]] ||
+    die "supply a domain or IP address, e.g. example.com or fe80::1%eth0"
+for cmd in ping ip getent awk timeout mktemp; do
+    command -v "$cmd" >/dev/null || die "missing '$cmd' (see --help for requirements)"
+done
+[[ -r /proc/uptime ]] || die "Linux /proc is required"
+utf8=0
+[[ $(locale charmap 2>/dev/null) == UTF-8 ]] && utf8=1
+export LC_ALL=C
+
+route_to() {
+    local address=$1
+    local -a zone=()
+    [[ $address == *%* ]] && zone=(oif "${address#*%}")
+    ip -o route get "${address%%%*}" "${zone[@]}" 2>/dev/null
+}
+
+if [[ $target == *:* ]]; then
+    ip -6 route show match "${target%%%*}/128" >/dev/null 2>&1 ||
+        die "invalid IPv6 address '$target'"
+    dest=$target
+else
+    mapfile -t addresses < <(getent ahosts "$target" |
+        awk '$2 == "STREAM" && !seen[$1]++ {print $1}')
+    (( ${#addresses[@]} )) || die "could not resolve '$target'"
+    dest=${addresses[0]}
+    for address in "${addresses[@]}"; do
+        if route_to "$address" >/dev/null; then dest=$address; break; fi
+    done
+fi
+family=-4
+[[ $dest == *:* ]] && family=-6
+work=$(mktemp -d) || die "could not create a temporary directory"
+screen=0
+tty=0
+[[ -t 1 && ${TERM:-dumb} != dumb ]] && tty=1
+color=0
+(( tty )) && [[ -z ${NO_COLOR:-} ]] && color=1
+
+stop_jobs() {
+    local pid
+    for pid in $(jobs -pr); do kill "$pid" 2>/dev/null || :; done
+    wait 2>/dev/null || :
+}
+cleanup() {
+    trap - EXIT
+    stop_jobs
+    rm -rf -- "$work"
+    (( screen )) && printf '\033[0m\033[?25h\033[?1049l'
+    :
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+
+# A bounded window keeps discovery moving past routers that ignore ICMP.
+# Publish the complete path with one rename while live samples use the old one.
+discover() {
+    trap stop_jobs EXIT
+    trap 'exit 143' TERM HUP
+    local first ttl last pid line addr reply reached=0 terminal=0 final=0
+    local -a hops=() pids=()
+    for ((first=1; first<=30 && !terminal; first+=5)); do
+        last=$((first + 4))
+        pids=()
+        for ((ttl=first; ttl<=last; ttl++)); do
+            ping "$family" -n -c 1 -W 1 -t "$ttl" "$dest" >"$work/ttl.$ttl" 2>&1 &
+            pids+=("$!")
+        done
+        for pid in "${pids[@]}"; do wait "$pid" || :; done
+        for ((ttl=first; ttl<=last && !terminal; ttl++)); do
+            while IFS= read -r line; do
+                if [[ $line == *' bytes from '* && $line == *'icmp_seq='* ]]; then
+                    hops[ttl]=$dest
+                    final=$ttl reached=1 terminal=1
+                    break
+                elif [[ $line == From\ * ]]; then
+                    read -r _ addr reply <<< "$line"
+                    [[ $addr =~ ^[[:xdigit:].:]+(%[[:alnum:]_.-]+)?$ ]] || continue
+                    hops[ttl]=$addr
+                    final=$ttl
+                    case $reply in
+                        *[Uu]nreachable*|*[Pp]rohibited*) terminal=1 ;;
+                    esac
+                    break
+                fi
+            done < "$work/ttl.$ttl"
+        done
+    done
+    {
+        for ((ttl=1; ttl<=final; ttl++)); do
+            printf '%d %s\n' "$ttl" "${hops[ttl]:-*}"
+        done
+        (( reached )) || printf 'DST %s\n' "$dest"
+    } > "$work/path.next"
+    mv -- "$work/path.next" "$work/path"
+}
+
+read_route() {
+    local entry i state carrier
+    local -a parts=()
+    entry=$(route_to "$dest")
+    read -ra parts <<< "$entry"
+    dev= host_ip= gateway= link=OFF
+    for ((i=0; i<${#parts[@]}; i++)); do
+        case ${parts[i]} in
+            dev) dev=${parts[i+1]} ;;
+            src) host_ip=${parts[i+1]} ;;
+            via) gateway=${parts[i+1]} ;;
+        esac
+    done
+    if [[ -n $dev ]]; then
+        if [[ -z $gateway ]]; then
+            gateway=$(ip "$family" route show default dev "$dev" 2>/dev/null |
+                awk '{for (i=1;i<NF;i++) if ($i=="via") {print $(i+1); exit}}')
+        fi
+        gateway=${gateway:-on-link}
+        state=unknown carrier=1
+        [[ ! -r /sys/class/net/$dev/operstate ]] || read -r state < "/sys/class/net/$dev/operstate"
+        { read -r carrier < "/sys/class/net/$dev/carrier"; } 2>/dev/null || carrier=1
+        [[ $carrier != 0 && ( $state == up || $state == unknown ) ]] && link=ON
+    fi
+    :
+}
+
+read_config() {
+    local index lease options
+    dns= dhcp=
+    if [[ -n $dev ]]; then
+        if command -v resolvectl >/dev/null; then
+            dns=$(timeout 1 resolvectl dns "$dev" 2>/dev/null |
+                awk '{sub(/^.*\):[[:space:]]*/, ""); if ($1 ~ /^[0-9a-fA-F:.]+[%#[:alnum:]_.:-]*$/) print $1; exit}')
+        fi
+        if { read -r index < "/sys/class/net/$dev/ifindex"; } 2>/dev/null; then
+            lease=/run/systemd/netif/leases/$index
+            [[ ! -r $lease ]] || dhcp=$(awk -F= '$1=="SERVER_ADDRESS" {print $2; exit}' "$lease")
+        fi
+        if command -v nmcli >/dev/null && [[ -z $dhcp || -z $dns ]]; then
+            options=$(timeout 1 nmcli -e no -g DHCP4.OPTION,IP4.DNS,IP6.DNS device show "$dev" 2>/dev/null)
+            [[ -n $dhcp ]] || dhcp=$(awk '
+                match($0,/dhcp_server_identifier[[:space:]]*=[[:space:]]*[0-9.]+/) {
+                    server=substr($0,RSTART,RLENGTH); sub(/^.*=[[:space:]]*/,"",server); print server; exit
+                }' <<< "$options")
+            [[ -n $dns ]] || dns=$(awk '/^[0-9a-fA-F:.]+$/ {print; exit}' <<< "$options")
+        fi
+    fi
+    if [[ -z $dns && -r /etc/resolv.conf ]]; then
+        dns=$(awk '$1=="nameserver" {print $2; exit}' /etc/resolv.conf)
+    fi
+}
+
+# /proc/uptime is monotonic and has centisecond resolution.
+clock_cs() {
+    local uptime
+    read -r uptime _ < /proc/uptime
+    clock=$((10#${uptime%.*} * 100 + 10#${uptime#*.}))
+}
+sleep_until() {
+    local remaining delay
+    clock_cs
+    remaining=$(($1 - clock))
+    if (( remaining > 0 )); then
+        printf -v delay '%d.%02d' "$((remaining / 100))" "$((remaining % 100))"
+        sleep "$delay"
+    fi
+}
+counters() {
+    rx= tx=
+    if [[ -n $dev ]]; then
+        { read -r rx < "/sys/class/net/$dev/statistics/rx_bytes"; } 2>/dev/null || rx=
+        { read -r tx < "/sys/class/net/$dev/statistics/tx_bytes"; } 2>/dev/null || tx=
+    fi
+    clock_cs
+    sample_at=$clock
+}
+
+probe() {
+    local id address n=0 pid
+    local -a pids=()
+    while read -r id address; do
+        ((++n))
+        if [[ $address == '*' || -z $dev ]]; then
+            : > "$work/echo.$n"
+        else
+            ping "$family" -n -c 1 -W 1.5 "$address" > "$work/echo.$n" 2>&1 &
+            pids+=("$!")
+        fi
+    done < "$work/sample"
+    for pid in "${pids[@]}"; do wait "$pid" || :; done
+}
+
+render() {
+    local rows=0 cols=100 dimensions
+    if (( tty )); then
+        # Keep the output terminal available while capturing stty's stdout.
+        { dimensions=$(stty size <&3 2>/dev/null); } 3>&1
+        [[ $dimensions =~ ^[1-9][0-9]*\ [1-9][0-9]*$ ]] && read -r rows cols <<< "$dimensions"
+    fi
+    awk -v cols="$cols" -v rows="$rows" -v live="$screen" -v tick="$frame" \
+        -v utf="$utf8" -v color="$color" -v dir="$work" -v target="$target" -v dest="$dest" \
+        -v dev="$dev" -v host="$host_ip" -v dns="$dns" -v dhcp="$dhcp" -v gate="$gateway" -v link="$link" \
+        -v rx="$rx" -v tx="$tx" -v oldrx="$old_rx" -v oldtx="$old_tx" -v elapsed="$elapsed" '
+    function ink(n) {return color ? sprintf("\033[38;5;%dm", n) : ""}
+    function rep(s,n,   out) {out=""; while (n-- > 0) out=out s; return out}
+    function pad(s,w) {return sprintf("%-*.*s",w,w,s)}
+    function clean(s) {gsub(/[^[:print:]]/,"?",s); return s}
+    function rule(w,title) {return h " " title " " rep(h,w-length(title)-3)}
+    function field(key,value,shade,   w,lead) {
+        w=lw-9; value=clean(value); if (value=="") value="unknown"
+        lead=pad(key,8)
+        do {
+            left[++nl]=" " dim lead reset shade pad(substr(value,1,w),w) reset
+            value=substr(value,w+1); lead=pad("",8)
+        } while (length(value))
+    }
+    function rate(cur,prev,   b,i) {
+        if (cur=="" || prev=="" || cur+0<prev+0 || elapsed<=0) return "sampling"
+        b=(cur-prev)*800/elapsed
+        for (i=1;i<4 && b>=1000;i++) b/=1000
+        return sprintf(i==1 ? "%.0f %s" : "%.1f %s",b,units[i])
+    }
+    function traffic(label,cur,prev) {
+        field(label,rate(cur,prev),bright)
+        field("Total",(cur=="" ? "unknown" : sprintf("%.2f MiB",cur/1048576)),normal)
+    }
+    # Preserve the RTT text reported by ping, including a possible < bound.
+    function latency(file,   s,t) {
+        while ((getline s < file)>0) {
+            if (s ~ /bytes from / && match(s,/time[=<][0-9]+([.][0-9]+)?/)) {
+                t=substr(s,RSTART+4,RLENGTH-4); sub(/^=/,"",t); close(file); return t
+            }
+            if (s ~ /[Pp]ermission denied|[Oo]peration not permitted/) denied=1
+        }
+        close(file); return ""
+    }
+    function hop(id,addr,t,   rtt,k,count,paint,meter,spare,first,line,label) {
+        count=0; paint=ink(16); label="--"
+        if (t!="") {
+            rtt=t; sub(/^</,"",rtt); rtt+=0
+            for (k=1;k<=10;k++) {
+                if (rtt<limit[k] || (rtt==limit[k] && t~/^</)) break
+            }
+            if (rtt>500) k=12
+            count=13-k; paint=ink(palette[k]); label=t " ms"
+        }
+        if (count>0 && bw<12) {
+            # Keep one distinct length per green band even on a narrow screen.
+            count=(k<=4 ? bw+1-k : int((count*(bw-4)+7)/8))
+        }
+        meter=paint rep(block,count) reset
+        spare=bw-count
+        meter=meter (count ? track rep(dot,spare) : ink(16) rep(" ",spare)) reset
+        first=1
+        do {
+            line=sprintf(" %3s %-*s ",first?id:"",aw,substr(addr,1,aw))
+            if (first) line=line meter " " (t==""?dim:paint) sprintf("%10s",label) reset " "
+            else line=line rep(" ",bw+12)
+            hops[++nh]=line; addr=substr(addr,aw+1); first=0
+        } while (length(addr))
+    }
+    function printline(s) {framebuf=framebuf s "\n"}
+    function panelrow(a,b) {return edge v reset a edge v reset b edge v reset}
+    BEGIN {
+        h=utf?"─":"-"; v=utf?"│":"|"; tl=utf?"╭":"+"; tr=utf?"╮":"+"
+        bl=utf?"╰":"+"; br=utf?"╯":"+"; topjoin=utf?"┬":"+"; botjoin=utf?"┴":"+"
+        block=utf?"▄":"#"; dot=utf?"·":"."
+        reset=color?sprintf("\033[0m"):""; edge=ink(67); dim=ink(109)
+        normal=ink(252); bright=ink(87); track=ink(239)
+        split("bit/s kbit/s Mbit/s Gbit/s",units)
+        split("5 10 25 50 75 100 150 200 300 400",limit)
+        split("46 40 34 28 214 208 202 205 204 196 160 88",palette)
+        stacked=cols<76; lw=stacked?cols-2:int((cols-3)/3); rw=stacked?lw:cols-3-lw
+        if (cols<34 || (live && rows>0 && rows<5)) {
+            tiny=1; printline(substr("hopping | enlarge terminal",1,cols)); exit
+        }
+        bw=rw>=44?12:7; aw=rw-bw-18
+        left[++nl]=" " bright pad("NETWORK",lw-1) reset
+        field("Device",dev,normal); field("Host IP",host,normal)
+        field("DNS IP",dns,normal); field("DHCP IP",dhcp,normal); field("Gateway",gate,normal)
+        field("Link",link,link=="ON"?ink(46):ink(196))
+        left[++nl]=edge rule(lw,"TRAFFIC") reset
+        traffic("Down",rx,oldrx); traffic("Up",tx,oldtx)
+        targetline=target==dest?dest:target " / " dest
+        do {
+            head[++nn]=" " bright pad(substr(targetline,1,rw-2),rw-2) reset " "
+            targetline=substr(targetline,rw-1)
+        } while (length(targetline))
+        head[++nn]=dim sprintf(" %3s %-*s %-*s %10s ","HOP",aw,"ADDRESS",bw,"METER","RTT") reset
+    }
+    {hop($1,$2,latency(dir "/echo." NR))}
+    END {
+        if (!tiny) {
+            if (denied) hops[++nh]=" " pad("ICMP permission denied",rw-1)
+            # Paginate body lines only when screen height is limited.
+            if (stacked) {
+                for (i=1;i<=nl;i++) body[++nb]=left[i]
+                body[++nb]=edge rule(lw,"HOP-PING") reset
+                for (i=1;i<=nn;i++) body[++nb]=head[i]
+                for (i=1;i<=nh;i++) body[++nb]=hops[i]
+                cap=(live && rows>0 && nb>rows-2 ? rows-2 : nb)
+                pages=int((nb+cap-1)/cap); page=int(tick/2)%pages
+                title="hopping" (pages>1?" " (page+1) "/" pages:"")
+                printline(edge tl rule(lw,title) tr reset)
+                for (i=page*cap+1;i<=nb && i<=(page+1)*cap;i++)
+                    printline(edge v reset body[i] edge v reset)
+            } else {
+                nb=(nl>nn+nh?nl:nn+nh)
+                cap=(live && rows>0 && nb>rows-2 ? rows-2 : nb)
+                # Keep network info and column headings in view across hop pages.
+                fixed=(nn<cap ? nn : 0); perpage=cap-fixed
+                rightpages=int((nh+nn-fixed+perpage-1)/perpage)
+                leftpages=int((nl+cap-1)/cap)
+                pages=(rightpages>leftpages?rightpages:leftpages); page=int(tick/2)%pages
+                title="HOP-PING" (pages>1?" " (page+1) "/" pages:"")
+                printline(edge tl rule(lw,"hopping") topjoin rule(rw,title) tr reset)
+                for (i=1;i<=cap;i++) {
+                    li=i+(page%leftpages)*cap
+                    ri=i+(i<=fixed?0:(page%rightpages)*perpage)
+                    a=(li<=nl?left[li]:pad("",lw))
+                    b=(ri<=nn?head[ri]:(ri<=nn+nh?hops[ri-nn]:pad("",rw)))
+                    printline(panelrow(a,b))
+                }
+            }
+            if (stacked) printline(edge bl rep(h,lw) br reset)
+            else printline(edge bl rep(h,lw) botjoin rep(h,rw) br reset)
+        }
+        if (live) printf "\033[H\033[J%s",substr(framebuf,1,length(framebuf)-1)
+        else printf "%s",framebuf
+    }' "$work/sample"
+}
+
+if (( loop && tty )); then
+    screen=1
+    printf '\033[?1049h\033[?25l'
+fi
+(( tty )) && printf 'Discovering route to %s ...\n' "$dest" >&2
+read_route
+read_config
+counters
+old_rx=$rx old_tx=$tx old_at=$sample_at old_dev=$dev
+printf 'DST %s\n' "$dest" > "$work/path"
+trace_pid=
+if [[ -n $dev ]]; then
+    discover & trace_pid=$!
+    wait "$trace_pid" || die "could not discover the path"
+    trace_pid=
+fi
+frame=0
+clock_cs
+next_trace=$((clock + 3000))
+next_frame=$((old_at + 100))
+old_route="$dev/$gateway/$host_ip/$link"
+while :; do
+    clock_cs
+    read_route
+    current_route="$dev/$gateway/$host_ip/$link"
+    # Discovery is the only background job between samples.
+    if [[ -n $trace_pid && $(jobs -pr) != "$trace_pid" ]]; then
+        wait "$trace_pid" 2>/dev/null || :
+        trace_pid=
+    fi
+    if [[ $current_route != "$old_route" ]]; then
+        if [[ -n $trace_pid ]]; then
+            kill "$trace_pid" 2>/dev/null || :
+            wait "$trace_pid" 2>/dev/null || :
+            trace_pid=
+        fi
+        printf 'DST %s\n' "$dest" > "$work/path"
+        if [[ $dev != "$old_dev" ]]; then old_rx= old_tx=; fi
+        read_config
+        next_trace=0
+    fi
+    if (( clock >= next_trace )); then
+        if [[ -n $dev && -z $trace_pid ]]; then
+            discover & trace_pid=$!
+        fi
+        next_trace=$((clock + 3000))
+    fi
+    # Use one immutable hop list for both the probes and this frame.
+    cp -- "$work/path" "$work/sample" || die "could not snapshot the path"
+    probe
+    sleep_until "$next_frame"
+    counters
+    elapsed=$((sample_at - old_at))
+    render || die "could not render the dashboard"
+    (( loop )) || break
+    old_rx=$rx old_tx=$tx old_at=$sample_at old_dev=$dev old_route=$current_route
+    next_frame=$((sample_at + 200))
+    ((++frame))
+done
