@@ -3,28 +3,36 @@
 
 usage() {
     cat <<'HELP'
-Usage: hopping [-l | -loop | --loop] DOMAIN_OR_IP
+Usage: hopping [-l | -loop | --loop] [-u SECONDS] [-r SECONDS] DOMAIN_OR_IP
 
   hopping example.com          Show one snapshot and exit
   hopping -l 1.1.1.1           Update every two seconds (Ctrl+C to quit)
   hopping ::1 -loop            Monitor an IPv6 destination
+  hopping -l -u 4 -r 40 example.com
+
+Loop timing (positive whole seconds):
+  -u, -updatetime SECONDS      Update the dashboard (default 2)
+  -r, --rediscover SECONDS     Rediscover the route (default 30)
 
 Requires Bash, Linux iputils ping, iproute2 (ip), getent, awk and coreutils.
 On Debian/Ubuntu, the networking packages are iputils-ping and iproute2.
 
-The route is discovered with ICMP hop limits up to 30, and refreshed every
-30 seconds in loop mode. Each known address gets its own direct echo probe.
+The route is discovered with ICMP hop limits up to 30. Each known address
+gets its own direct echo probe.
 RTT is the round trip from this machine to that address. An empty meter
-means no echo reply within 1.5 seconds. A * is an unidentified hop. A DST
-row tests the destination when discovery could not establish its hop number.
+means no echo reply within 1.5 seconds (1 second for one-second updates).
+A * is an unidentified hop. A DST row tests the destination when discovery
+could not establish its hop number.
 The four green bands start at 0, 5, 10 and 25 ms. At 50 ms the meter
 turns orange. Above 500 ms it shows a single dark-red block.
 
 Link ON means the selected interface has a route and an active link.
 Gateway shows the next hop, or the interface default for an on-link target.
 Rates cover all traffic on that interface. MiB totals are interface counters
-since creation or reset. DNS shows the first reported resolver. DHCP shows
-the IPv4 server when systemd-networkd or NetworkManager exposes the lease.
+since creation or reset. DHCP IP shows the IPv4 DHCP server for the selected
+interface when its lease is available. In WSL, "(Windows host)" identifies
+the DHCP server of the Windows adapter used to reach the destination.
+DNS shows the first reported resolver.
 Small windows stack the panels. Long live views rotate through pages.
 Set NO_COLOR=1 to disable colors. Redirected output is plain text.
 HELP
@@ -33,14 +41,25 @@ HELP
 die() { printf 'hopping: %s\n' "$*" >&2; exit 1; }
 loop=0
 target=
-for arg in "$@"; do
-    case $arg in
+update_seconds=2
+rediscover_seconds=30
+while (( $# )); do
+    case $1 in
         -l|-loop|--loop) loop=1 ;;
+        -u|-updatetime|-r|--rediscover)
+            # Strip leading zeros and leave room for conversion to centiseconds.
+            [[ ${2-} =~ ^0*([1-9][0-9]{0,15})$ ]] || die "$1 requires a positive whole number of seconds (up to 16 digits)"
+            case $1 in
+                -u|-updatetime) update_seconds=${BASH_REMATCH[1]} ;;
+                -r|--rediscover) rediscover_seconds=${BASH_REMATCH[1]} ;;
+            esac
+            shift ;;
         -h|--help) usage; exit 0 ;;
-        -*) die "unknown option '$arg' (see --help)" ;;
-        *) [[ -z $target && -n $arg ]] || die "supply one domain or IP"
-           target=$arg ;;
+        -*) die "unknown option '$1' (see --help)" ;;
+        *) [[ -z $target && -n $1 ]] || die "supply one domain or IP"
+           target=$1 ;;
     esac
+    shift
 done
 [[ -n $target ]] || { usage >&2; exit 2; }
 [[ $target =~ ^[a-zA-Z0-9:.][a-zA-Z0-9_.:%-]*$ && ${#target} -le 253 ]] ||
@@ -101,8 +120,6 @@ trap 'exit 143' TERM HUP
 # A bounded window keeps discovery moving past routers that ignore ICMP.
 # Publish the complete path with one rename while live samples use the old one.
 discover() {
-    trap stop_jobs EXIT
-    trap 'exit 143' TERM HUP
     local first ttl last pid line addr reply reached=0 terminal=0 final=0
     local -a hops=() pids=()
     for ((first=1; first<=30 && !terminal; first+=5)); do
@@ -168,9 +185,37 @@ read_route() {
     :
 }
 
+# A WSL guest can have a virtual uplink with no DHCP lease of its own.
+wsl_host_dhcp_server() {
+    [[ $dev != lo && $link == ON && $(< /proc/sys/kernel/osrelease) == *[Mm]icrosoft* ]] || return
+    command -v powershell.exe >/dev/null || return
+    [[ -n $(ip "$family" route show default dev "$dev" 2>/dev/null) ]] || return
+
+    # Pass the numeric destination as data and let Windows choose its route.
+    printf '%s\n' "$dest" | timeout 5 powershell.exe -NoLogo -NoProfile -NonInteractive -Command '
+        $ErrorActionPreference = "Stop"
+        $destination = [Console]::ReadLine()
+        $index = Find-NetRoute -RemoteIPAddress $destination |
+            Select-Object -First 1 -ExpandProperty InterfaceIndex
+        foreach ($adapter in [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+            if (!$adapter.Supports([Net.NetworkInformation.NetworkInterfaceComponent]::IPv4)) { continue }
+            $properties = $adapter.GetIPProperties()
+            $ipv4 = $properties.GetIPv4Properties()
+            if ($ipv4.Index -ne $index -or !$ipv4.IsDhcpEnabled) { continue }
+            foreach ($server in $properties.DhcpServerAddresses) {
+                if ($server.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetwork -and
+                    !$server.Equals([Net.IPAddress]::Any)) {
+                    $server.IPAddressToString
+                    return
+                }
+            }
+        }
+    ' 2>/dev/null | tr -d '\r'
+}
+
 read_config() {
     local index lease options
-    dns= dhcp=
+    dns= dhcp= dhcp_from_host=0
     if [[ -n $dev ]]; then
         if command -v resolvectl >/dev/null; then
             dns=$(timeout 1 resolvectl dns "$dev" 2>/dev/null |
@@ -187,6 +232,10 @@ read_config() {
                     server=substr($0,RSTART,RLENGTH); sub(/^.*=[[:space:]]*/,"",server); print server; exit
                 }' <<< "$options")
             [[ -n $dns ]] || dns=$(awk '/^[0-9a-fA-F:.]+$/ {print; exit}' <<< "$options")
+        fi
+        if [[ -z $dhcp ]]; then
+            dhcp=$(wsl_host_dhcp_server)
+            [[ -z $dhcp ]] || dhcp_from_host=1
         fi
     fi
     if [[ -z $dns && -r /etc/resolv.conf ]]; then
@@ -206,8 +255,23 @@ sleep_until() {
     remaining=$(($1 - clock))
     if (( remaining > 0 )); then
         printf -v delay '%d.%02d' "$((remaining / 100))" "$((remaining % 100))"
-        sleep "$delay"
+        sleep "$delay" &
+        wait "$!"
     fi
+}
+
+# A separate timer lets several discoveries finish between dashboard updates.
+run_discovery() {
+    local repeat=$1 deadline=$2
+    trap stop_jobs EXIT
+    trap 'exit 143' TERM HUP
+    while :; do
+        sleep_until "$deadline"
+        clock_cs
+        deadline=$((clock + rediscover_seconds * 100))
+        discover || return 1
+        (( repeat )) || return 0
+    done
 }
 counters() {
     rx= tx=
@@ -227,7 +291,7 @@ probe() {
         if [[ $address == '*' || -z $dev ]]; then
             : > "$work/echo.$n"
         else
-            ping "$family" -n -c 1 -W 1.5 "$address" > "$work/echo.$n" 2>&1 &
+            ping "$family" -n -c 1 -W "$echo_timeout" "$address" > "$work/echo.$n" 2>&1 &
             pids+=("$!")
         fi
     done < "$work/sample"
@@ -243,7 +307,8 @@ render() {
     fi
     awk -v cols="$cols" -v rows="$rows" -v live="$screen" -v tick="$frame" \
         -v utf="$utf8" -v color="$color" -v dir="$work" -v target="$target" -v dest="$dest" \
-        -v dev="$dev" -v host="$host_ip" -v dns="$dns" -v dhcp="$dhcp" -v gate="$gateway" -v link="$link" \
+        -v dev="$dev" -v host="$host_ip" -v dns="$dns" -v dhcp="$dhcp" -v dhcp_from_host="$dhcp_from_host" \
+        -v gate="$gateway" -v link="$link" \
         -v rx="$rx" -v tx="$tx" -v oldrx="$old_rx" -v oldtx="$old_tx" -v elapsed="$elapsed" '
     function ink(n) {return color ? sprintf("\033[38;5;%dm", n) : ""}
     function rep(s,n,   out) {out=""; while (n-- > 0) out=out s; return out}
@@ -321,7 +386,9 @@ render() {
         bw=rw>=44?12:7; aw=rw-bw-18
         left[++nl]=" " bright pad("NETWORK",lw-1) reset
         field("Device",dev,normal); field("Host IP",host,normal)
-        field("DNS IP",dns,normal); field("DHCP IP",dhcp,normal); field("Gateway",gate,normal)
+        field("DNS IP",dns,normal); field("DHCP IP",dhcp,normal)
+        if (dhcp_from_host) field("","(Windows host)",dim)
+        field("Gateway",gate,normal)
         field("Link",link,link=="ON"?ink(46):ink(196))
         left[++nl]=edge rule(lw,"TRAFFIC") reset
         traffic("Down",rx,oldrx); traffic("Up",tx,oldtx)
@@ -385,23 +452,31 @@ counters
 old_rx=$rx old_tx=$tx old_at=$sample_at old_dev=$dev
 printf 'DST %s\n' "$dest" > "$work/path"
 trace_pid=
+echo_timeout=1.5
+probe_window_cs=150
+if (( loop && update_seconds == 1 )); then
+    echo_timeout=1
+    probe_window_cs=100
+fi
 if [[ -n $dev ]]; then
-    discover & trace_pid=$!
-    wait "$trace_pid" || die "could not discover the path"
-    trace_pid=
+    run_discovery 0 0 &
+    wait "$!" || die "could not discover the path"
+    if (( loop )); then
+        clock_cs
+        run_discovery 1 "$((clock + rediscover_seconds * 100))" & trace_pid=$!
+    fi
 fi
 frame=0
-clock_cs
-next_trace=$((clock + 3000))
 next_frame=$((old_at + 100))
 old_route="$dev/$gateway/$host_ip/$link"
 while :; do
-    clock_cs
+    # Keep readings recent even when the user chooses a long update interval.
+    sleep_until "$((next_frame - probe_window_cs))"
     read_route
     current_route="$dev/$gateway/$host_ip/$link"
     # Discovery is the only background job between samples.
     if [[ -n $trace_pid && $(jobs -pr) != "$trace_pid" ]]; then
-        wait "$trace_pid" 2>/dev/null || :
+        wait "$trace_pid" || die "could not rediscover the path"
         trace_pid=
     fi
     if [[ $current_route != "$old_route" ]]; then
@@ -413,13 +488,9 @@ while :; do
         printf 'DST %s\n' "$dest" > "$work/path"
         if [[ $dev != "$old_dev" ]]; then old_rx= old_tx=; fi
         read_config
-        next_trace=0
-    fi
-    if (( clock >= next_trace )); then
-        if [[ -n $dev && -z $trace_pid ]]; then
-            discover & trace_pid=$!
+        if [[ -n $dev ]]; then
+            run_discovery "$loop" 0 & trace_pid=$!
         fi
-        next_trace=$((clock + 3000))
     fi
     # Use one immutable hop list for both the probes and this frame.
     cp -- "$work/path" "$work/sample" || die "could not snapshot the path"
@@ -430,6 +501,6 @@ while :; do
     render || die "could not render the dashboard"
     (( loop )) || break
     old_rx=$rx old_tx=$tx old_at=$sample_at old_dev=$dev old_route=$current_route
-    next_frame=$((sample_at + 200))
+    next_frame=$((sample_at + update_seconds * 100))
     ((++frame))
 done
