@@ -14,7 +14,7 @@ From the folder containing `hopping`, run a single snapshot or watch the route u
 ./hopping -loop 1.1.1.1       # Live dashboard for an IP address
 ```
 
-Loop mode updates the dashboard every **2 seconds** and rediscovers the route every **30 seconds** by default. You can set custom interval independently, if you wish: use `-u` or `-updatetime` for dashboard updates and `-r` or `--rediscover` for route discovery. For example:
+Loop mode updates the dashboard every **2 seconds** and rediscovers the route every **30 seconds** by default. You can set a custom interval (timing) by using `-u` or `-updatetime` for dashboard updates and `-r` or `--rediscover` for route discovery. For example:
 
 ```bash
 ./hopping -l -u 4 -r 40 tonga-gov.pt
@@ -22,7 +22,7 @@ Loop mode updates the dashboard every **2 seconds** and rediscovers the route ev
 
 Press **Ctrl+C** to exit loop mode. A `*` marks a hop whose address couldn't be identified. An empty meter with `--` means there was no ping reply. Later hops can still respond.
 
-**DHCP IP** is the IPv4 address of the DHCP server that issued the lease. In WSL, the virtual interface can have no lease of its own. On the default interface, `hopping` can then use Windows PowerShell to look up the adapter Windows would use for the destination. A value marked `(Windows host)` comes from that adapter. If neither system reports a server, the field shows `unknown`.
+**DHCP IP** is the IPv4 address of the DHCP server that issued the lease. In some virtualized NICs, it may show as 'unknown'. In WSL, the virtual interface can have no lease of its own. On the default interface, `hopping` can then use Windows PowerShell to look up the adapter Windows would use for the destination. A value marked `(Windows host)` comes from that adapter. If neither system reports a server, the field shows `unknown`.
 
 ## Run from any directory
 
